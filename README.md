@@ -134,6 +134,23 @@ are not: those name specific external resources, and claiming a team's whole
 list because the profile carries it would sign the app for things it has no
 business claiming.
 
+**A Mac build needs sandbox entitlements an iOS build never did.** On iOS,
+printing needs nothing and a usage description is enough for the camera or
+photos. Sandboxed on the Mac, each is refused without its entitlement: printing
+shows "This application does not support printing", the camera stays black.
+Mac entitlements are read for the platform being shipped, so a
+`CODE_SIGN_ENTITLEMENTS[sdk=macosx*]` file is found. On top of whatever the
+project declares, a Release Mac build gets the sandbox, network client,
+user-selected files and printing, plus the entitlement for every usage
+description its Info.plist carries (camera, microphone, photos, contacts,
+calendars, location, Bluetooth). Keys the project mentions, including a
+deliberate `false`, are left as written. Every addition is named in the log.
+
+**The shipped artifact is checked, not just the archive.** After export
+re-signs the app, the `.pkg` or `.ipa` is unpacked and each bundle's
+entitlements are read back. If any declared key is missing, the run stops
+before validation, so nothing is uploaded.
+
 **Automatic signing does not work with an API key.** Xcode's *cloud signing*
 service refuses these keys with "Cloud signing permission error", which reads
 like a permissions problem with the key itself. It is not — the same key can

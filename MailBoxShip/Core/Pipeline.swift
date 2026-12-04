@@ -347,12 +347,14 @@ struct Pipeline {
         }) {
             await context.keychain.attach()
             do {
-                try await embedEntitlements(inArchiveAt: archivePath, team: context.team,
-                                            renames: renames,
-                                            signingIdentity: context.signingIdentity,
-                                            profileFiles: profileFiles,
-                                            extraEntitlements: extraEntitlements)
-                let artifact = try await export(profiles: complete, team: context.team)
+                let declared = try await embedEntitlements(
+                    inArchiveAt: archivePath, team: context.team,
+                    renames: renames,
+                    signingIdentity: context.signingIdentity,
+                    profileFiles: profileFiles,
+                    extraEntitlements: extraEntitlements)
+                let artifact = try await export(profiles: complete, team: context.team,
+                                                expectedEntitlements: declared)
                 await context.keychain.detach()
                 return artifact
             } catch {
@@ -1659,11 +1661,57 @@ struct Pipeline {
     ///
     /// Only keys the project never mentions are filled. A declared value —
     /// including a deliberate `false` — is left exactly as written.
+    ///
+    /// Printing belongs with them for the same reason. An iOS app prints with
+    /// no entitlement at all; the same code sandboxed on the Mac is refused
+    /// before the print panel opens, with a system alert telling the user that
+    /// "This application does not support printing". The entitlement grants
+    /// nothing beyond the system print panel itself.
     private static let macAppStoreEntitlements: [String: Any] = [
         "com.apple.security.app-sandbox": true,
         "com.apple.security.network.client": true,
         "com.apple.security.files.user-selected.read-write": true,
+        "com.apple.security.print": true,
     ]
+
+    /// Sandbox entitlements an app has already asked the person for, as told
+    /// by the usage descriptions in its Info.plist.
+    ///
+    /// On iOS the usage description *is* the permission: write it, and the
+    /// camera prompt appears. On the Mac the sandbox sits in front of that
+    /// prompt, and without the matching entitlement the request is refused
+    /// before any prompt is shown — the camera is simply black, the photo
+    /// library empty. A Catalyst app carried over from iOS has every usage
+    /// description and none of these keys, so it ships looking fine and
+    /// breaks in exactly the features its descriptions name.
+    private static let macEntitlementsByUsageDescription: [(usage: [String], key: String)] = [
+        (["NSCameraUsageDescription"], "com.apple.security.device.camera"),
+        (["NSMicrophoneUsageDescription"], "com.apple.security.device.audio-input"),
+        (["NSPhotoLibraryUsageDescription", "NSPhotoLibraryAddUsageDescription"],
+         "com.apple.security.personal-information.photos-library"),
+        (["NSContactsUsageDescription"], "com.apple.security.personal-information.addressbook"),
+        (["NSCalendarsUsageDescription", "NSCalendarsFullAccessUsageDescription",
+          "NSCalendarsWriteOnlyAccessUsageDescription"],
+         "com.apple.security.personal-information.calendars"),
+        (["NSLocationUsageDescription", "NSLocationWhenInUseUsageDescription",
+          "NSLocationAlwaysAndWhenInUseUsageDescription"],
+         "com.apple.security.personal-information.location"),
+        (["NSBluetoothAlwaysUsageDescription"], "com.apple.security.device.bluetooth"),
+    ]
+
+    /// The sandbox entitlements a bundle's Info.plist usage descriptions call for.
+    private static func macEntitlementsImplied(byInfoPlistAt path: String) -> [String: Any] {
+        guard let data = FileManager.default.contents(atPath: path),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: data, format: nil) as? [String: Any]
+        else { return [:] }
+        var implied: [String: Any] = [:]
+        for (usage, key) in macEntitlementsByUsageDescription
+        where usage.contains(where: { plist[$0] != nil }) {
+            implied[key] = true
+        }
+        return implied
+    }
 
     /// Embed each bundle's declared entitlements into the archive.
     ///
@@ -1681,11 +1729,15 @@ struct Pipeline {
     /// finds. Archiving ad-hoc instead would be simpler, but Xcode refuses:
     /// a target declaring entitlements demands a provisioning profile at build
     /// time, which is exactly what signing at export exists to avoid.
+    ///
+    /// Returns the entitlement keys each bundle was signed with, by the bundle
+    /// id it ships as, so the exported artifact can be checked against them.
+    @discardableResult
     private func embedEntitlements(
         inArchiveAt archive: String, team: String, renames: [String: String] = [:],
         signingIdentity: String? = nil, profileFiles: [String: URL] = [:],
         extraEntitlements: [String: String] = [:],
-    ) async throws {
+    ) async throws -> [String: Set<String>] {
         // macOS keeps the ad-hoc carrier — export re-signs over it and the
         // path is proven through validation and upload. iOS cannot: Xcode
         // derives an iOS archive's *eligible distribution methods* from the
@@ -1780,6 +1832,22 @@ struct Pipeline {
                     }
                 }
 
+                // What the app's own usage descriptions already ask for. Only
+                // keys the target never mentions; a declared `false` stays.
+                let implied = Self.macEntitlementsImplied(byInfoPlistAt: plist).filter {
+                    !(resolved?.keys.contains($0.key) ?? false)
+                }
+                if !implied.isEmpty {
+                    resolved = try Self.adding(
+                        implied, toEntitlementsAt: resolved?.file,
+                        stagedAs: identifier, in: work)
+                    for key in implied.keys.sorted() {
+                        log("  + \(identifier): added \(key) — its Info.plist asks for this "
+                            + "permission, and the Mac sandbox refuses it without the "
+                            + "entitlement.\n")
+                    }
+                }
+
                 // A declared `false` is the one value Apple will not take: the
                 // Mac App Store refuses an unsandboxed app outright ("App
                 // sandbox not enabled"), and it refuses it at the very end,
@@ -1806,7 +1874,7 @@ struct Pipeline {
 
         // A project that declares no entitlements anywhere needs no signing
         // here — leave the archive exactly as export has always received it.
-        guard !declared.isEmpty else { return }
+        guard !declared.isEmpty else { return [:] }
 
         // Nested code first. A failure here is reported but not fatal: if it
         // actually matters, sealing the bundle around it fails next and that
@@ -1864,6 +1932,81 @@ struct Pipeline {
             }
             log("  Entitlements embedded for \(target.id) "
                 + "(\(target.keys.count) key\(target.keys.count == 1 ? "" : "s"))\n")
+        }
+        return Dictionary(declared.map { ($0.id, $0.keys) }, uniquingKeysWith: { $0.union($1) })
+    }
+
+    /// Read the entitlements back out of the artifact that will actually be
+    /// uploaded, and refuse to go on if any declared key is gone.
+    ///
+    /// The check in `embedEntitlements` reads the ad-hoc carrier; export then
+    /// re-signs every bundle with the real identity and profile. A key lost in
+    /// that re-sign uploads cleanly, passes review, and fails on the user's
+    /// machine — a sandboxed Mac app without `com.apple.security.print` shows
+    /// "This application does not support printing" — so it is checked here,
+    /// where nothing has been sent yet.
+    ///
+    /// An artifact that cannot be unpacked leaves the verdict to validation; a
+    /// tool failing to read the package is not evidence the package is wrong.
+    private func verifyShippedEntitlements(
+        artifact: String, expected: [String: Set<String>],
+    ) async throws {
+        guard !expected.isEmpty else { return }
+        let fm = FileManager.default
+        let unpacked = work.appendingPathComponent("build/shipped-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: unpacked) }
+
+        let extraction: Shell.Result
+        if artifact.hasSuffix(".app") {
+            // A Mac development export is the bundle itself; copy it so the
+            // walk below sees it the same way as an unpacked package.
+            try? fm.createDirectory(at: unpacked, withIntermediateDirectories: true)
+            extraction = await Shell.run("/usr/bin/ditto", [
+                artifact,
+                unpacked.appendingPathComponent((artifact as NSString).lastPathComponent).path,
+            ])
+        } else if artifact.hasSuffix(".pkg") {
+            // --expand-full unpacks each component's Payload into a real tree.
+            extraction = await Shell.run(
+                "/usr/sbin/pkgutil", ["--expand-full", artifact, unpacked.path])
+        } else {
+            try? fm.createDirectory(at: unpacked, withIntermediateDirectories: true)
+            extraction = await Shell.run(
+                "/usr/bin/ditto", ["-x", "-k", artifact, unpacked.path])
+        }
+        guard extraction.succeeded, let walker = fm.enumerator(atPath: unpacked.path) else {
+            log("  ⚠︎ Could not unpack \((artifact as NSString).lastPathComponent) to check its "
+                + "entitlements; validation will judge it.\n")
+            return
+        }
+
+        var found: [String: String] = [:]
+        for case let relative as String in walker
+        where relative.hasSuffix(".app") || relative.hasSuffix(".appex") {
+            let bundle = unpacked.appendingPathComponent(relative).path
+            let plist = [
+                (bundle as NSString).appendingPathComponent("Contents/Info.plist"),
+                (bundle as NSString).appendingPathComponent("Info.plist"),
+            ].first { fm.fileExists(atPath: $0) }
+            if let plist, let id = bundleIdentifier(atPlist: plist), found[id] == nil {
+                found[id] = bundle
+            }
+        }
+
+        for (id, keys) in expected.sorted(by: { $0.key < $1.key }) {
+            guard let bundle = found[id] else {
+                log("  ⚠︎ \(id) was not found in the exported package to check.\n")
+                continue
+            }
+            let shipped = await embeddedEntitlementKeys(at: bundle)
+            let missing = keys.subtracting(shipped).sorted()
+            guard missing.isEmpty else {
+                throw ShipError("\(id) lost \(missing.joined(separator: ", ")) when export re-signed "
+                    + "it. The app would install and then fail wherever those are needed, so "
+                    + "nothing was uploaded.")
+            }
+            log("  ✓ \(id) ships with all \(keys.count) declared entitlement"
+                + "\(keys.count == 1 ? "" : "s")\n")
         }
     }
 
@@ -2401,7 +2544,10 @@ struct Pipeline {
             + "deploy again — nothing was uploaded."
     }
 
-    private func export(profiles: [String: String], team: String) async throws -> String {
+    private func export(
+        profiles: [String: String], team: String,
+        expectedEntitlements: [String: Set<String>] = [:],
+    ) async throws -> String {
         onStage(.export)
         let exportsPackage = input.platform.isMacBundle && input.configuration == .release
         log("\n→ Exporting signed \(exportsPackage ? "package" : "app")…\n")
@@ -2460,6 +2606,7 @@ struct Pipeline {
         if input.platform == .iOS {
             try await verifyProvisioned(ipa: kept)
         }
+        try await verifyShippedEntitlements(artifact: kept, expected: expectedEntitlements)
         return kept
     }
 
