@@ -1032,7 +1032,8 @@ struct AdvancedView: View {
         var scheme = schemes.contains(store.current.scheme) ? store.current.scheme : schemes[0]
         if store.current.scheme != scheme { store.binding(\.scheme).wrappedValue = scheme }
 
-        var info = await ProjectInspector.inspect(projectPath: path, scheme: scheme)
+        var info = await ProjectInspector.inspect(
+            projectPath: path, scheme: scheme, shipping: store.current.platformOverride)
         info.schemes = schemes
         detected = info
 

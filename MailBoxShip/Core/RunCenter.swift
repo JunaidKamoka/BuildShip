@@ -203,7 +203,8 @@ enum RunPlan {
         log("→ Reading \((path as NSString).lastPathComponent)…\n")
         let (schemes, _) = await ProjectInspector.list(projectPath: path)
         let scheme = schemes.contains(profile.scheme) ? profile.scheme : (schemes.first ?? profile.scheme)
-        var info = await ProjectInspector.inspect(projectPath: path, scheme: scheme)
+        var info = await ProjectInspector.inspect(
+            projectPath: path, scheme: scheme, shipping: profile.platformOverride)
         info.schemes = schemes
         profile.scheme = scheme
         if let platform = info.platform { profile.detectedPlatform = platform }

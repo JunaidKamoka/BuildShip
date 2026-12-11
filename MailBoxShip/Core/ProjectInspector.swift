@@ -374,6 +374,21 @@ enum ProjectInspector {
         return await inspectResolved(projectPath: projectPath, scheme: scheme, destination: nil)
     }
 
+    /// `inspect`, read from the side a profile ships on when that is native macOS.
+    ///
+    /// One multiplatform target can name a different bundle id per SDK — the iPhone app under
+    /// `app.id` and a Mac app under its own App Store record as
+    /// `PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*] = app.id.mac`. The iOS-first read sees only the
+    /// iPhone id, so a macOS profile was filled with it and every run was refused at preflight.
+    /// Mac Catalyst is left alone: its Mac-side read derives a `maccatalyst.` id that universal
+    /// purchase does not use.
+    static func inspect(projectPath: String, scheme: String, shipping pinned: ShipPlatform?) async -> Info {
+        let info = await inspect(projectPath: projectPath, scheme: scheme)
+        guard pinned == .macOS, info.platform != .macOS, info.canBuild(.macOS) == true else { return info }
+        let mac = await inspect(projectPath: projectPath, scheme: scheme, platform: .macOS)
+        return mac.bundleID.isEmpty ? info : mac
+    }
+
     private static func inspectResolved(projectPath: String, scheme: String, destination: String?) async -> Info {
         var info = Info()
         var hostCameFromScheme = false
@@ -695,7 +710,11 @@ enum ProjectInspector {
         scheme current: String, projectPath: String,
     ) async -> (projectPath: String, scheme: String, info: Info, sameApp: Bool)? {
         if info.platform == platform || info.canBuild(platform) == true {
-            return (projectPath, current, info, true)
+            // Read again from the Mac side: the same target may give the Mac app its own bundle id.
+            var resolved = platform == .macOS && info.platform != .macOS
+                ? await inspect(projectPath: projectPath, scheme: current, shipping: .macOS) : info
+            resolved.schemes = info.schemes
+            return (projectPath, current, resolved, resolved.bundleID == info.bundleID)
         }
         if !info.bundleID.isEmpty {
             if let sibling = await scheme(
